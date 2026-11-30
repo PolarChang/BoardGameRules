@@ -28,12 +28,16 @@ def init_editorial_db():
         cur.execute("CREATE TABLE IF NOT EXISTS editorial_answers (id TEXT PRIMARY KEY, answer TEXT NOT NULL)")
         cur.execute("CREATE TABLE IF NOT EXISTS editorial_requests (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, response TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL)")
         cur.execute("CREATE TABLE IF NOT EXISTS editorial_usage (day TEXT PRIMARY KEY, calls INTEGER NOT NULL)")
+        cur.execute("CREATE TABLE IF NOT EXISTS editorial_submissions (version TEXT PRIMARY KEY, game_id TEXT NOT NULL, submitted_at TEXT NOT NULL)")
+        cur.execute("CREATE TABLE IF NOT EXISTS editorial_chapter_reviews (version TEXT NOT NULL, chapter TEXT NOT NULL, approved INTEGER NOT NULL, note TEXT NOT NULL, reviewed_at TEXT NOT NULL, PRIMARY KEY (version, chapter))")
         conn.commit()
     finally:
         conn.close()
     from src.editorial_visuals import init_visual_db
+    from src.editorial_release import init_release_store
     init_visual_db()
     init_community_db()
+    init_release_store()
 
 
 def admin(value):
@@ -116,6 +120,127 @@ class Docs(BaseModel):
     url: str = Field(max_length=1000)
 
 
+class ChapterReview(BaseModel):
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    chapter: str = Field(min_length=1, max_length=200)
+    approved: bool
+    note: str = Field(default="", max_length=2000)
+
+
+class Submission(BaseModel):
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+def review_chapters(document):
+    """Use original chapter/coverage membership, retaining every remaining block."""
+    blocks = document["blocks"]
+    chapters, assigned = [], set()
+    original = document.get("chapters") or []
+    if not isinstance(original, list):
+        original = []
+    groups = [(str(c.get("id", "")), c.get("title", ""), c.get("rule_ids", []))
+              for c in original if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"]
+              and isinstance(c.get("title", ""), str) and isinstance(c.get("rule_ids", []), list)]
+    if not groups:
+        groups = [(b["id"], b["fields"].get("章節", b["id"]), [b["id"], *refs(b["fields"].get("規則", ""))])
+                  for b in blocks if b["kind"] == "涵蓋"]
+    for identifier, title, rule_ids in groups:
+        members = {value for value in rule_ids if isinstance(value, str)}
+        for b in blocks:
+            if b["kind"] == "FAQ" and members.intersection(refs(b["fields"].get("引用", ""))):
+                members.add(b["id"])
+            if b["kind"] == "圖片" and members.intersection(refs(b["fields"].get("相關規則", ""))):
+                members.add(b["id"])
+        selected = [b["id"] for b in blocks if b["id"] in members]
+        if selected:
+            chapters.append({"id": "chapter:" + hashlib.sha256(identifier.encode()).hexdigest(), "title": title or identifier, "block_ids": selected})
+            assigned.update(selected)
+    remaining = [b["id"] for b in blocks if b["id"] not in assigned]
+    if remaining:
+        chapters.append({"id": "shared", "title": "文件、共用內容與其他條文", "block_ids": remaining})
+    return chapters
+
+
+def chapter_status(cur, item):
+    cur.execute("SELECT chapter, approved, note, reviewed_at FROM editorial_chapter_reviews WHERE version=?", (item["id"],))
+    saved = {row["chapter"]: dict(row) for row in cur.fetchall()}
+    return [{**chapter, **saved.get(chapter["id"], {"approved": 0, "note": "", "reviewed_at": None})}
+            for chapter in review_chapters(item["document"])]
+
+
+def pending_versions(cur, game_id):
+    cur.execute("SELECT v.id, s.submitted_at FROM editorial_versions v JOIN editorial_submissions s ON s.version=v.id WHERE v.game_id=? AND v.published_at IS NULL ORDER BY s.submitted_at DESC, v.id LIMIT 100", (game_id,))
+    return [dict(row) for row in cur.fetchall()]
+
+
+@router.get("/pending")
+def pending(game_id: str, identifier: str = ""):
+    check_game(game_id)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        candidates = pending_versions(cur, game_id)
+        selected = identifier or (candidates[0]["id"] if candidates else "")
+        if selected and not any(row["id"] == selected for row in candidates):
+            raise HTTPException(404, "找不到待審版本")
+        return {"versions": candidates, "version": selected,
+                "document": version(cur, game_id, selected)["document"] if selected else None}
+    finally:
+        conn.close()
+
+
+@router.post("/submit")
+def submit(game_id: str, body: Submission, x_knowledge_admin: str = Header(default="")):
+    admin(x_knowledge_admin)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE editorial_versions SET id=id WHERE game_id=? AND id=?", (game_id, body.version))
+        item = version(cur, game_id, body.version)
+        if item["published_at"]:
+            raise HTTPException(409, "此版本已發布")
+        if head(cur, game_id) != item["base_version"]:
+            raise HTTPException(409, "正式版本已更新，請重新建立修訂稿")
+        cur.execute("INSERT INTO editorial_submissions (version,game_id,submitted_at) VALUES (?,?,?) ON CONFLICT (version) DO NOTHING",
+                    (body.version, game_id, datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+        return {"version": body.version, "chapters": chapter_status(cur, item)}
+    finally:
+        conn.close()
+
+
+@router.get("/review/{identifier}")
+def review_status(game_id: str, identifier: str, x_knowledge_admin: str = Header(default="")):
+    admin(x_knowledge_admin)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        item = version(cur, game_id, identifier)
+        return {"version": identifier, "chapters": chapter_status(cur, item)}
+    finally:
+        conn.close()
+
+
+@router.post("/review")
+def review_chapter(game_id: str, body: ChapterReview, x_knowledge_admin: str = Header(default="")):
+    admin(x_knowledge_admin)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE editorial_versions SET id=id WHERE game_id=? AND id=?", (game_id, body.version))
+        item = version(cur, game_id, body.version)
+        if item["published_at"]:
+            raise HTTPException(409, "正式版無法更改審核結果，請建立修訂稿")
+        if body.chapter not in {c["id"] for c in review_chapters(item["document"])}:
+            raise HTTPException(404, "找不到章節")
+        cur.execute("INSERT INTO editorial_chapter_reviews (version,chapter,approved,note,reviewed_at) VALUES (?,?,?,?,?) ON CONFLICT (version,chapter) DO UPDATE SET approved=excluded.approved,note=excluded.note,reviewed_at=excluded.reviewed_at",
+                    (body.version, body.chapter, int(body.approved), body.note, datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+        return {"version": body.version, "chapters": chapter_status(cur, item)}
+    finally:
+        conn.close()
+
+
 @router.get("")
 def current(game_id: str):
     check_game(game_id)
@@ -123,7 +248,7 @@ def current(game_id: str):
     try:
         cur = conn.cursor()
         identifier = head(cur, game_id)
-        return {"version": identifier, "document": version(cur, game_id, identifier)["document"] if identifier else None}
+        return {"version": identifier, "document": version(cur, game_id, identifier)["document"] if identifier else None, "pending_versions": pending_versions(cur, game_id)}
     finally:
         conn.close()
 
@@ -183,12 +308,15 @@ def publish(game_id: str, body: Publish, x_knowledge_admin: str = Header(default
     conn = _connect()
     try:
         cur = conn.cursor()
+        cur.execute("UPDATE editorial_versions SET id=id WHERE game_id=? AND id=?", (game_id, body.version))
         item = version(cur, game_id, body.version)
         issues = validate_publication(item["document"])
         if issues:
             raise HTTPException(422, {"message": "整理稿尚不可發布", "issues": issues})
         from src.editorial_visuals import validate_assets
         validate_assets(cur, game_id, item["document"])
+        if not item["published_at"] and any(not chapter["approved"] for chapter in chapter_status(cur, item)):
+            raise HTTPException(422, "請逐章完成審核，全部通過後才可整份發布")
         if not item["published_at"] and item["base_version"] != body.expected_version:
             raise HTTPException(409, "此草稿依據舊版本建立，請重新匯入")
         cur.execute("INSERT INTO editorial_heads (game_id,version) VALUES (?,?) ON CONFLICT (game_id) DO NOTHING", (game_id, ""))
@@ -207,14 +335,27 @@ def publish(game_id: str, body: Publish, x_knowledge_admin: str = Header(default
 def google_doc(game_id: str, body: Docs, x_knowledge_admin: str = Header(default="")):
     admin(x_knowledge_admin)
     check_game(game_id)
+
+    return read_google_doc(body)
+
+
+def read_google_doc(body: Docs):
     match = re.fullmatch(r"https://docs\.google\.com/document/d/([A-Za-z0-9_-]+)(?:/[^?\s#]*)?(?:[?#][^\s]*)?", body.url)
     if not match:
         raise HTTPException(422, "請提供 Google Docs 文件連結")
     import google.auth
+    from google.auth.exceptions import GoogleAuthError
     from google.auth.transport.requests import AuthorizedSession
-    credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/documents.readonly"])
-    with AuthorizedSession(credentials) as session:
-        response = session.get("https://docs.googleapis.com/v1/documents/" + match.group(1), params={"includeTabsContent": "true"}, timeout=30)
+    from requests import RequestException
+
+    try:
+        credentials, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/documents.readonly"])
+        with AuthorizedSession(credentials) as session:
+            response = session.get("https://docs.googleapis.com/v1/documents/" + match.group(1), params={"includeTabsContent": "true"}, timeout=30)
+    except GoogleAuthError as exc:
+        raise HTTPException(503, "Google Docs 授權暫時無法使用，請重新授權服務或改用貼上文字。") from exc
+    except RequestException as exc:
+        raise HTTPException(503, "暫時無法連線至 Google Docs，請稍後重試或改用貼上文字。") from exc
     if not response.ok:
         raise HTTPException(422, "無法讀取文件；請確認已分享檢視權限給服務帳號，並已啟用 Google Docs API。也可改用貼上文字。")
     data = response.json()
@@ -269,6 +410,10 @@ def refs(value):
 def ask(game_id: str, body: Question):
     if not body.request_id:
         return answer_question(game_id, body)
+    from src.editorial_release import release_status
+    managed = release_status(game_id)
+    if managed["generation"] and managed["version"] != body.version:
+        raise HTTPException(409, "正式版已更新，請重新載入再詢問")
     # A high-entropy per-request capability, never returned by list endpoints.
     identifier = hashlib.sha256((game_id + body.request_id).encode()).hexdigest()
     fingerprint = hashlib.sha256(json.dumps(body.model_dump(), sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -524,3 +669,78 @@ def gemini_usage(game_id: str, x_knowledge_admin: str = Header(default='')):
     check_game(game_id)
     from src.local_usage import summary
     return {**usage_summary(game_id), 'local_usage': summary(game_id)}
+
+
+class ReleaseExport(BaseModel):
+    source_pdfs: dict[str, str] = Field(default_factory=dict, max_length=100)
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    source_links: dict[str, str] = Field(default_factory=dict, max_length=100)
+
+
+class PublicReleaseWrite(BaseModel):
+    expected_generation: int = Field(ge=0)
+    document: dict | None
+    images: dict[str, dict[str, str]] = Field(default_factory=dict, max_length=100)
+
+
+@router.post("/public-release/export")
+def export_public_release(game_id: str, body: ReleaseExport, x_knowledge_admin: str = Header(default="")):
+    from src.editorial_release import export_release_images, project_release
+
+    admin(x_knowledge_admin)
+    check_game(game_id)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        if head(cur, game_id) != body.version:
+            raise HTTPException(409, "管理端版本已更新，請重新載入")
+        item = version(cur, game_id, body.version)
+        if not item["published_at"]:
+            raise HTTPException(409, "請先完成審核並發布管理端版本")
+        projected = project_release(item["document"], body.source_links)
+        images = export_release_images(cur, game_id, projected)
+        from src.editorial_source_pages import append_source_pages
+        from src.import_jobs import read_staged_upload
+        for source_id, digest in body.source_pdfs.items():
+            if source_id not in body.source_links:
+                raise HTTPException(422, "請確認所選原書可公開")
+            data = read_staged_upload(game_id, digest)
+            try:
+                append_source_pages(projected, images, source_id, data, digest)
+            except (ValueError, RuntimeError) as error:
+                raise HTTPException(422, "無法讀取所選原書 PDF") from error
+        return {"document": projected, "images": images}
+    finally:
+        conn.close()
+
+
+def authorize_release_sync(key):
+    configured = os.getenv("KNOWLEDGE_RELEASE_SYNC_KEY", "")
+    if len(configured) < 32:
+        raise HTTPException(503, "公開發布同步尚未設定")
+    if not secrets.compare_digest(configured.encode(), key.encode()):
+        raise HTTPException(401, "無法驗證公開發布同步權限")
+
+
+@router.get("/public-release")
+def public_release_status(game_id: str, x_knowledge_release_sync: str = Header(default="")):
+    from src.editorial_release import release_status
+
+    authorize_release_sync(x_knowledge_release_sync)
+    return release_status(game_id)
+
+
+@router.put("/public-release")
+def write_public_release(game_id: str, body: PublicReleaseWrite, x_knowledge_release_sync: str = Header(default="")):
+    from src.editorial_release import apply_release, project_release
+
+    authorize_release_sync(x_knowledge_release_sync)
+    if body.document is not None:
+        raw = body.document
+        issues = validate_publication(raw)
+        if issues:
+            raise HTTPException(422, {"message": "整理稿尚不可發布", "issues": issues})
+        links = {b["id"]: b["fields"]["網址"] for b in raw["blocks"] if b["kind"] == "來源" and "網址" in b["fields"]}
+        if project_release(raw, links) != raw:
+            raise HTTPException(422, "發布資料含非公開欄位")
+    return apply_release(game_id, body.expected_generation, body.document, body.images)

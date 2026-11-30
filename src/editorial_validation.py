@@ -36,6 +36,23 @@ def validate_draft(document):
         if b["id"] in seen:
             issues.append(b["id"] + "：編號重複")
         seen.add(b["id"])
+    if "chapters" in document:
+        chapters = document["chapters"]
+        if not isinstance(chapters, list):
+            issues.append("章節結構無效")
+        else:
+            chapter_ids = set()
+            for chapter in chapters:
+                if (not isinstance(chapter, dict) or not isinstance(chapter.get("id"), str)
+                        or not re.fullmatch(r"[A-Za-z0-9_-]+", chapter["id"])
+                        or not isinstance(chapter.get("title"), str)
+                        or not isinstance(chapter.get("rule_ids"), list)
+                        or not all(isinstance(value, str) and value in seen for value in chapter["rule_ids"])):
+                    issues.append("章節結構或條文引用無效")
+                    continue
+                if chapter["id"] in chapter_ids:
+                    issues.append("章節編號重複")
+                chapter_ids.add(chapter["id"])
     return issues
 
 

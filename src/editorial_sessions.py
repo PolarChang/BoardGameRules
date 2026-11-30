@@ -22,8 +22,8 @@ def _connection():
     return conn
 
 
-def create(key):
-    token = 'ksession.' + secrets.token_hex(32)
+def create(key, prefix='ksession'):
+    token = prefix + '.' + secrets.token_hex(32)
     conn = _connection()
     try:
         cur = conn.cursor()
@@ -35,8 +35,8 @@ def create(key):
         conn.close()
 
 
-def valid(token, key):
-    if not key or not re.fullmatch(r'ksession\.[a-f0-9]{64}', token or ''):
+def valid(token, key, prefix='ksession'):
+    if not key or not re.fullmatch(re.escape(prefix) + r'\.[a-f0-9]{64}', token or ''):
         return False
     conn = _connection()
     try:
