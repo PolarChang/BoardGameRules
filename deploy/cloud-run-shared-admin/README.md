@@ -1,0 +1,1 @@
+Cloud Run overlay for revision boardgame-rules-api-00021-bv9. The pinned base image comes from Cloud Build 4054e3d7-c650-45ae-aba8-ff027c9d364c. The only replacement is the production session module with a 30-day lifetime for new collection sessions. Build this directory as the Docker context.
