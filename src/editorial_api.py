@@ -28,6 +28,8 @@ def init_editorial_db():
         cur.execute("CREATE TABLE IF NOT EXISTS editorial_answers (id TEXT PRIMARY KEY, answer TEXT NOT NULL)")
         cur.execute("CREATE TABLE IF NOT EXISTS editorial_requests (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, response TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL)")
         cur.execute("CREATE TABLE IF NOT EXISTS editorial_usage (day TEXT PRIMARY KEY, calls INTEGER NOT NULL)")
+        cur.execute("CREATE TABLE IF NOT EXISTS editorial_submissions (version TEXT PRIMARY KEY, game_id TEXT NOT NULL, submitted_at TEXT NOT NULL)")
+        cur.execute("CREATE TABLE IF NOT EXISTS editorial_chapter_reviews (version TEXT NOT NULL, chapter TEXT NOT NULL, approved INTEGER NOT NULL, note TEXT NOT NULL, reviewed_at TEXT NOT NULL, PRIMARY KEY (version, chapter))")
         conn.commit()
     finally:
         conn.close()
@@ -116,6 +118,127 @@ class Docs(BaseModel):
     url: str = Field(max_length=1000)
 
 
+class ChapterReview(BaseModel):
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+    chapter: str = Field(min_length=1, max_length=200)
+    approved: bool
+    note: str = Field(default="", max_length=2000)
+
+
+class Submission(BaseModel):
+    version: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+def review_chapters(document):
+    """Use original chapter/coverage membership, retaining every remaining block."""
+    blocks = document["blocks"]
+    chapters, assigned = [], set()
+    original = document.get("chapters") or []
+    if not isinstance(original, list):
+        original = []
+    groups = [(str(c.get("id", "")), c.get("title", ""), c.get("rule_ids", []))
+              for c in original if isinstance(c, dict) and isinstance(c.get("id"), str) and c["id"]
+              and isinstance(c.get("title", ""), str) and isinstance(c.get("rule_ids", []), list)]
+    if not groups:
+        groups = [(b["id"], b["fields"].get("章節", b["id"]), [b["id"], *refs(b["fields"].get("規則", ""))])
+                  for b in blocks if b["kind"] == "涵蓋"]
+    for identifier, title, rule_ids in groups:
+        members = {value for value in rule_ids if isinstance(value, str)}
+        for b in blocks:
+            if b["kind"] == "FAQ" and members.intersection(refs(b["fields"].get("引用", ""))):
+                members.add(b["id"])
+            if b["kind"] == "圖片" and members.intersection(refs(b["fields"].get("相關規則", ""))):
+                members.add(b["id"])
+        selected = [b["id"] for b in blocks if b["id"] in members]
+        if selected:
+            chapters.append({"id": "chapter:" + hashlib.sha256(identifier.encode()).hexdigest(), "title": title or identifier, "block_ids": selected})
+            assigned.update(selected)
+    remaining = [b["id"] for b in blocks if b["id"] not in assigned]
+    if remaining:
+        chapters.append({"id": "shared", "title": "文件、共用內容與其他條文", "block_ids": remaining})
+    return chapters
+
+
+def chapter_status(cur, item):
+    cur.execute("SELECT chapter, approved, note, reviewed_at FROM editorial_chapter_reviews WHERE version=?", (item["id"],))
+    saved = {row["chapter"]: dict(row) for row in cur.fetchall()}
+    return [{**chapter, **saved.get(chapter["id"], {"approved": 0, "note": "", "reviewed_at": None})}
+            for chapter in review_chapters(item["document"])]
+
+
+def pending_versions(cur, game_id):
+    cur.execute("SELECT v.id, s.submitted_at FROM editorial_versions v JOIN editorial_submissions s ON s.version=v.id WHERE v.game_id=? AND v.published_at IS NULL ORDER BY s.submitted_at DESC, v.id LIMIT 100", (game_id,))
+    return [dict(row) for row in cur.fetchall()]
+
+
+@router.get("/pending")
+def pending(game_id: str, identifier: str = ""):
+    check_game(game_id)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        candidates = pending_versions(cur, game_id)
+        selected = identifier or (candidates[0]["id"] if candidates else "")
+        if selected and not any(row["id"] == selected for row in candidates):
+            raise HTTPException(404, "找不到待審版本")
+        return {"versions": candidates, "version": selected,
+                "document": version(cur, game_id, selected)["document"] if selected else None}
+    finally:
+        conn.close()
+
+
+@router.post("/submit")
+def submit(game_id: str, body: Submission, x_knowledge_admin: str = Header(default="")):
+    admin(x_knowledge_admin)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE editorial_versions SET id=id WHERE game_id=? AND id=?", (game_id, body.version))
+        item = version(cur, game_id, body.version)
+        if item["published_at"]:
+            raise HTTPException(409, "此版本已發布")
+        if head(cur, game_id) != item["base_version"]:
+            raise HTTPException(409, "正式版本已更新，請重新建立修訂稿")
+        cur.execute("INSERT INTO editorial_submissions (version,game_id,submitted_at) VALUES (?,?,?) ON CONFLICT (version) DO NOTHING",
+                    (body.version, game_id, datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+        return {"version": body.version, "chapters": chapter_status(cur, item)}
+    finally:
+        conn.close()
+
+
+@router.get("/review/{identifier}")
+def review_status(game_id: str, identifier: str, x_knowledge_admin: str = Header(default="")):
+    admin(x_knowledge_admin)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        item = version(cur, game_id, identifier)
+        return {"version": identifier, "chapters": chapter_status(cur, item)}
+    finally:
+        conn.close()
+
+
+@router.post("/review")
+def review_chapter(game_id: str, body: ChapterReview, x_knowledge_admin: str = Header(default="")):
+    admin(x_knowledge_admin)
+    conn = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("UPDATE editorial_versions SET id=id WHERE game_id=? AND id=?", (game_id, body.version))
+        item = version(cur, game_id, body.version)
+        if item["published_at"]:
+            raise HTTPException(409, "正式版無法更改審核結果，請建立修訂稿")
+        if body.chapter not in {c["id"] for c in review_chapters(item["document"])}:
+            raise HTTPException(404, "找不到章節")
+        cur.execute("INSERT INTO editorial_chapter_reviews (version,chapter,approved,note,reviewed_at) VALUES (?,?,?,?,?) ON CONFLICT (version,chapter) DO UPDATE SET approved=excluded.approved,note=excluded.note,reviewed_at=excluded.reviewed_at",
+                    (body.version, body.chapter, int(body.approved), body.note, datetime.now(timezone.utc).isoformat()))
+        conn.commit()
+        return {"version": body.version, "chapters": chapter_status(cur, item)}
+    finally:
+        conn.close()
+
+
 @router.get("")
 def current(game_id: str):
     check_game(game_id)
@@ -123,7 +246,7 @@ def current(game_id: str):
     try:
         cur = conn.cursor()
         identifier = head(cur, game_id)
-        return {"version": identifier, "document": version(cur, game_id, identifier)["document"] if identifier else None}
+        return {"version": identifier, "document": version(cur, game_id, identifier)["document"] if identifier else None, "pending_versions": pending_versions(cur, game_id)}
     finally:
         conn.close()
 
@@ -183,12 +306,15 @@ def publish(game_id: str, body: Publish, x_knowledge_admin: str = Header(default
     conn = _connect()
     try:
         cur = conn.cursor()
+        cur.execute("UPDATE editorial_versions SET id=id WHERE game_id=? AND id=?", (game_id, body.version))
         item = version(cur, game_id, body.version)
         issues = validate_publication(item["document"])
         if issues:
             raise HTTPException(422, {"message": "整理稿尚不可發布", "issues": issues})
         from src.editorial_visuals import validate_assets
         validate_assets(cur, game_id, item["document"])
+        if not item["published_at"] and any(not chapter["approved"] for chapter in chapter_status(cur, item)):
+            raise HTTPException(422, "請逐章完成審核，全部通過後才可整份發布")
         if not item["published_at"] and item["base_version"] != body.expected_version:
             raise HTTPException(409, "此草稿依據舊版本建立，請重新匯入")
         cur.execute("INSERT INTO editorial_heads (game_id,version) VALUES (?,?) ON CONFLICT (game_id) DO NOTHING", (game_id, ""))

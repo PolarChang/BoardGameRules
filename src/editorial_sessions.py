@@ -22,21 +22,22 @@ def _connection():
     return conn
 
 
-def create(key):
-    token = 'ksession.' + secrets.token_hex(32)
+def create(key, prefix='ksession'):
+    lifetime = 30 * 24 * 60 * 60 if prefix == 'csession' else 7200
+    token = prefix + '.' + secrets.token_hex(32)
     conn = _connection()
     try:
         cur = conn.cursor()
         cur.execute('DELETE FROM editorial_sessions WHERE expires<=?', (time.time(),))
-        cur.execute('INSERT INTO editorial_sessions (id,generation,expires) VALUES (?,?,?)', (_digest(token), _generation(key), time.time() + 7200))
+        cur.execute('INSERT INTO editorial_sessions (id,generation,expires) VALUES (?,?,?)', (_digest(token), _generation(key), time.time() + lifetime))
         conn.commit()
         return token
     finally:
         conn.close()
 
 
-def valid(token, key):
-    if not key or not re.fullmatch(r'ksession\.[a-f0-9]{64}', token or ''):
+def valid(token, key, prefix='ksession'):
+    if not key or not re.fullmatch(re.escape(prefix) + r'\.[a-f0-9]{64}', token or ''):
         return False
     conn = _connection()
     try:

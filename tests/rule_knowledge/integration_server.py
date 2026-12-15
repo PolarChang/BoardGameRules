@@ -87,9 +87,13 @@ def create_app():
         {"kind": "流程連線", "id": "EDGE-LOOP", "fields": {"流程": "FLOW-DEMO", "起點": "NODE-ACTION", "終點": "NODE-ACTION", "條件": "繼續遊戲", "順序": "2", "循環": "是", "狀態": "已確認"}},
     ])
     draft = editorial.save(game_id, editorial.Draft(document=manuscript), "integration-only")
+    for chapter in editorial.review_status(game_id, draft["version"], "integration-only")["chapters"]:
+        editorial.review_chapter(game_id, editorial.ChapterReview(version=draft["version"], chapter=chapter["id"], approved=True), "integration-only")
     editorial.publish(game_id, editorial.Publish(version=draft["version"], confirmed=True), "integration-only")
     app = FastAPI(title="Isolated knowledge integration")
     app.include_router(editorial.router)
+    from src.collection_session_api import router as collection_sessions
+    app.include_router(collection_sessions)
     from src.game_catalog_api import router as catalogue_router
     app.include_router(catalogue_router, prefix="/api/knowledge")
 
